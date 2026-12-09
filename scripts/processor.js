@@ -13,6 +13,11 @@
  *  8. Delete the original MP4 from R2 (no longer needed - HLS replaces it)
  *  9. PATCH the app API to mark as processed (hlsProcessed=true)
  *
+ * Original-only shortcut: recommended videos and originals under 10 MB skip
+ * the teaser and HLS steps - only the thumbnail is generated, the original
+ * MP4 is kept, and the app API is told to serve it directly
+ * (videoOriginalOnly=true). See scripts/original-only.js.
+ *
  * Quality heights are controlled per SaaS tier (videoQualityHeights field).
  * If empty, defaults to [720, 1080]. The processor never upscales beyond
  * the original video resolution.
@@ -27,6 +32,7 @@ const { resolveSources } = require('./source-resolver')
 const { sourceExtensionForKey } = require('./source-key-policy')
 const { validateExerciseId } = require('./processor-id')
 const { itemLabel, variantLabel, safeErrorLabel } = require('./processor-log')
+const { shouldSkipHls } = require('./original-only')
 const { S3Client, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand, DeleteObjectCommand } = require('@aws-sdk/client-s3')
 const fs   = require('fs')
 const path = require('path')
@@ -94,14 +100,14 @@ async function updateProgress(id, progress) {
                 }
 }
 
-async function markDone({ id, originalVideoKey, media, hlsProcessed = true, derivedBytes, sourceDeleted }) {
+async function markDone({ id, originalVideoKey, media, hlsProcessed = true, videoOriginalOnly = false, derivedBytes, sourceDeleted }) {
                 const res = await fetch(`${APP_URL}/api/admin/video-processor`, {
                                             method: 'PATCH',
                                             headers: {
                                                                                         'Content-Type': 'application/json',
                                                                                         'x-processor-key': PROCESSOR_API_KEY,
                                             },
-                                            body: JSON.stringify({ id, hlsProcessed, originalVideoKey, media, processingProgress: hlsProcessed ? 100 : 99, ...(derivedBytes !== undefined ? { derivedBytes, sourceDeleted } : {}) }),
+                                            body: JSON.stringify({ id, hlsProcessed, originalVideoKey, media, processingProgress: (hlsProcessed || videoOriginalOnly) ? 100 : 99, ...(videoOriginalOnly ? { videoOriginalOnly: true } : {}), ...(derivedBytes !== undefined ? { derivedBytes, sourceDeleted } : {}) }),
                 })
                 if (!res.ok) {
                                             const err = await res.json().catch(() => ({}))
@@ -209,7 +215,7 @@ async function processVariant(exercise, source, requestedHeights, variantIndex, 
                 const folder = source.key.slice(0, source.key.lastIndexOf('/') + 1)
                 if (source.alreadyProcessed) {
                                             console.log(`  check Reusing existing HLS for ${variantLabel(variantIndex, variantCount)}`)
-                                            return await derivedFolderBytes(folder)
+                                            return { derivedBytes: await derivedFolderBytes(folder), skipped: false }
                 }
 
                 const { id } = exercise
@@ -230,6 +236,25 @@ async function processVariant(exercise, source, requestedHeights, variantIndex, 
                                             await progress(5)
                                             const originalHeight = probeHeight(sourcePath, tmpDir)
                                             console.log(`  zoom Original resolution: ${originalHeight}p`)
+
+                                            const originalBytes = fs.statSync(sourcePath).size
+                                            const skipHls = shouldSkipHls({ isRecommended: Boolean(RECOMMENDED_SOURCE_MAP[exercise.id]), originalBytes })
+                                            if (skipHls) {
+                                                                                        console.log(`  skip Skipping HLS for ${variantLabel(variantIndex, variantCount)} (original-only, ${originalBytes} bytes)`)
+                                                                                        let thumbBytes = 0
+                                                                                        if (await objectExists(thumbKey)) {
+                                                                                                                    console.log('  check Thumbnail already exists, keeping it')
+                                                                                        } else {
+                                                                                                                    console.log(`  camera Generating thumbnail...`)
+                                                                                                                    executarFfmpeg(['-y', '-i', sourcePath, '-ss', '00:00:01', '-frames:v', '1', '-update', '1', '-q:v', '2', thumbPath], { cwd: tmpDir, stdio: 'ignore' })
+                                                                                                                    if (fs.existsSync(thumbPath)) {
+                                                                                                                                                        await uploadToR2(thumbKey, thumbPath, 'image/jpeg', tmpDir)
+                                                                                                                                                        thumbBytes = fs.statSync(thumbPath).size
+                                                                                                                    }
+                                                                                        }
+                                                                                        await progress(85)
+                                                                                        return { derivedBytes: thumbBytes, skipped: true }
+                                            }
 
                                             console.log(`  camera Generating thumbnail...`)
                                             executarFfmpeg(['-y', '-i', sourcePath, '-ss', '00:00:01', '-frames:v', '1', '-update', '1', '-q:v', '2', thumbPath], { cwd: tmpDir, stdio: 'ignore' })
@@ -287,9 +312,12 @@ async function processVariant(exercise, source, requestedHeights, variantIndex, 
                                             fs.writeFileSync(masterTmp, buildMasterPlaylist(variants), { flag: 'wx', mode: 0o600 })
                                             await uploadToR2(`${hlsFolder}master.m3u8`, masterTmp, 'application/vnd.apple.mpegurl', tmpDir)
                                             console.log('  list Master playlist generated')
-                                            return (fs.existsSync(thumbPath) ? fs.statSync(thumbPath).size : 0)
-                                                                                        + (fs.existsSync(teaserPath) ? fs.statSync(teaserPath).size : 0)
-                                                                                        + localDerivedBytes(path.join(tmpDir, 'hls'))
+                                            return {
+                                                                                        derivedBytes: (fs.existsSync(thumbPath) ? fs.statSync(thumbPath).size : 0)
+                                                                                                                    + (fs.existsSync(teaserPath) ? fs.statSync(teaserPath).size : 0)
+                                                                                                                    + localDerivedBytes(path.join(tmpDir, 'hls')),
+                                                                                        skipped: false,
+                                            }
                 } finally {
                                             fs.rmSync(tmpDir, { recursive: true, force: true })
                 }
@@ -305,10 +333,13 @@ async function processExercise(exercise) {
                 const requestedHeights = Array.isArray(videoQualityHeights) && videoQualityHeights.length > 0
                                             ? videoQualityHeights.filter((height) => QUALITY_CONFIG[height])
                                             : DEFAULT_HEIGHTS
-                const derivedBytesBySource = []
+                const variantResults = []
                 for (let i = 0; i < sources.length; i++) {
-                                            derivedBytesBySource.push(await processVariant(exercise, sources[i], requestedHeights, i, sources.length))
+                                            variantResults.push(await processVariant(exercise, sources[i], requestedHeights, i, sources.length))
                 }
+                const derivedBytesBySource = variantResults.map((result) => result.derivedBytes)
+                const skippedBySource = variantResults.map((result) => result.skipped)
+                const allSkipped = skippedBySource.length > 0 && skippedBySource.every(Boolean)
 
                 const primary = sources.find((source) => source.gender === 'male') || sources[0]
                 const nextMedia = {}
@@ -317,19 +348,27 @@ async function processExercise(exercise) {
                                             const key = entry && typeof entry === 'object' ? (toObjectKey(entry.key) || toObjectKey(entry.url)) : null
                                             if (!key && entry?.url) nextMedia[gender] = entry
                 }
-                for (const source of sources) {
+                for (let i = 0; i < sources.length; i++) {
+                                            const source = sources[i]
                                             if (!source.gender) continue
                                             const folder = source.key.slice(0, source.key.lastIndexOf('/') + 1)
                                             nextMedia[source.gender] = {
                                                                                         ...(nextMedia[source.gender] || {}),
                                                                                         key: source.key,
-                                                                                        url: authenticatedVideoUrl(`${folder}hls/master.m3u8`),
+                                                                                        url: skippedBySource[i] ? authenticatedVideoUrl(source.key) : authenticatedVideoUrl(`${folder}hls/master.m3u8`),
                                                                                         thumb: authenticatedVideoUrl(`${folder}thumb.jpg`),
                                             }
                 }
 
                 for (let i = 0; i < sources.length; i++) {
                                             const source = sources[i]
+                                            if (skippedBySource[i]) {
+                                                                                        // Original-only: keep the original MP4 and register
+                                                                                        // the thumbnail bytes only. Never delete the
+                                                                                        // original or confirm its deletion.
+                                                                                        if (!source.alreadyProcessed) await markDone({ id, originalVideoKey: source.key, hlsProcessed: false, derivedBytes: derivedBytesBySource[i], sourceDeleted: false })
+                                                                                        continue
+                                            }
                                             if (!source.alreadyProcessed) await markDone({ id, originalVideoKey: source.key, hlsProcessed: false, derivedBytes: derivedBytesBySource[i], sourceDeleted: false })
                                             if (!source.alreadyProcessed) {
                                                                                         await deleteFromR2(source.key)
@@ -337,8 +376,13 @@ async function processExercise(exercise) {
                                             }
                                             await markDone({ id, originalVideoKey: source.key, hlsProcessed: false, derivedBytes: derivedBytesBySource[i], sourceDeleted: true })
                 }
-                await markDone({ id, originalVideoKey: primary.key, media: nextMedia })
-                console.log(`  check Done - ${sources.length} video variant(s) processed`)
+                if (allSkipped) {
+                                            await markDone({ id, originalVideoKey: primary.key, media: nextMedia, hlsProcessed: false, videoOriginalOnly: true })
+                                            console.log(`  check Done - ${sources.length} video variant(s) kept as original-only (no HLS)`)
+                } else {
+                                            await markDone({ id, originalVideoKey: primary.key, media: nextMedia })
+                                            console.log(`  check Done - ${sources.length} video variant(s) processed`)
+                }
 }
 
 // --- Main ---------------------------------------------------------------------
